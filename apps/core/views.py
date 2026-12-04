@@ -344,3 +344,5 @@ def site_score_history(request, site_id):
     }
     
     return render(request, 'monitoring/site_scores.html', context)
+
+

@@ -3087,3 +3087,175 @@ def get_monitoring_status(request):
             'status': 'error',
             'message': str(e)
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
+from django.http import JsonResponse
+from django.db import transaction
+import json
+
+@csrf_exempt
+@require_http_methods(["POST"])
+@ip_allow(mode='all')
+def sync_server_sites(request):
+    """
+    Reconcile the sites of a server with an authoritative list from the host.
+
+    Expected JSON payload:
+        {
+            "server": "zoltan.man-1.vm.plesk-server.com",
+            "sites": [
+                {"name": "example.com", "ip": "45.155.21.252"},
+                ...
+            ],
+            "dry_run": false,        # optional, default false
+            "allow_empty": false     # optional, default false — required to wipe a server
+        }
+
+    Behavior:
+      - Server must already exist (matched by name).
+      - For each provided site:
+          * exists on THIS server   -> kept (server_ip refreshed if changed)
+          * exists on ANOTHER server -> 409, request aborted (transaction rolled back)
+          * does not exist          -> created
+      - Sites currently on this server but NOT in the payload -> deleted
+        (cascade removes snapshots/comparisons + remote files via pre_delete signals).
+
+    `dry_run: true` runs the full computation inside a transaction that is
+    rolled back at the end, so nothing is persisted. The response still lists
+    what *would* have happened.
+    """
+    # ---- Parse payload ---------------------------------------------------
+    try:
+        payload = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    server_name = (payload.get("server") or "").strip()
+    sites_data = payload.get("sites", [])
+    dry_run = bool(payload.get("dry_run", False))
+    allow_empty = bool(payload.get("allow_empty", False))
+
+    if not server_name:
+        return JsonResponse({"error": "'server' is required"}, status=400)
+    if not isinstance(sites_data, list):
+        return JsonResponse({"error": "'sites' must be a list"}, status=400)
+
+    # ---- Look up server --------------------------------------------------
+    try:
+        server = Server.objects.get(name=server_name)
+    except Server.DoesNotExist:
+        return JsonResponse(
+            {"error": f"Server '{server_name}' not found"}, status=404
+        )
+
+    # ---- Validate incoming list before touching the DB -------------------
+    incoming = []           # list of (name, ip|None)
+    seen_names = set()
+    for entry in sites_data:
+        if not isinstance(entry, dict):
+            return JsonResponse(
+                {"error": "Each 'sites' entry must be an object"}, status=400
+            )
+        name = (entry.get("name") or "").strip()
+        if not name:
+            return JsonResponse(
+                {"error": "Each site entry must have a non-empty 'name'"}, status=400
+            )
+        if name in seen_names:
+            return JsonResponse(
+                {"error": f"Duplicate site name in payload: {name}"}, status=400
+            )
+        seen_names.add(name)
+
+        ip = (entry.get("ip") or "").strip() or None
+        incoming.append((name, ip))
+
+    # ---- Safety: refuse to wipe a whole server on an empty payload -------
+    existing_qs = Site.objects.filter(server=server)
+    if not incoming and existing_qs.exists() and not allow_empty:
+        return JsonResponse(
+            {
+                "error": (
+                    "Refusing to delete all sites on this server. "
+                    "Pass 'allow_empty': true to confirm."
+                )
+            },
+            status=400,
+        )
+
+    created, updated, kept, deleted = [], [], [], []
+
+    # ---- Apply changes (or simulate under dry_run) -----------------------
+    try:
+        with transaction.atomic():
+            existing_by_name = {s.name: s for s in existing_qs}
+
+            # Create or update incoming sites
+            for name, ip in incoming:
+                site = existing_by_name.get(name)
+
+                if site is not None:
+                    # Already on this server.
+                    if ip is not None and site.server_ip != ip:
+                        site.server_ip = ip
+                        site.save(update_fields=["server_ip"])
+                        updated.append(name)
+                    else:
+                        kept.append(name)
+                    continue
+
+                # Not on this server — check for a cross-server conflict.
+                conflicting = (
+                    Site.objects.filter(name=name).exclude(server=server).first()
+                )
+                if conflicting is not None:
+                    # Raising inside atomic() rolls back any earlier writes.
+                    raise _Conflict(
+                        f"Site '{name}' already exists on server "
+                        f"'{conflicting.server.name if conflicting.server else '<none>'}'. "
+                        f"Refusing to reassign."
+                    )
+
+                Site.objects.create(
+                    name=name,
+                    server=server,
+                    server_ip=ip,          # may be None
+                )
+                created.append(name)
+
+            # Delete sites on this server not present in the payload.
+            to_delete = existing_qs.exclude(name__in=seen_names)
+            deleted = list(to_delete.values_list("name", flat=True))
+            to_delete.delete()
+
+            if dry_run:
+                # Roll everything back — nothing persists.
+                transaction.set_rollback(True)
+
+    except _Conflict as exc:
+        return JsonResponse({"error": str(exc)}, status=409)
+
+    # ---- Response --------------------------------------------------------
+    return JsonResponse(
+        {
+            "server": server.name,
+            "dry_run": dry_run,
+            "created": created,
+            "updated": updated,
+            "kept": kept,
+            "deleted": deleted,
+            "summary": {
+                "created": len(created),
+                "updated": len(updated),
+                "kept": len(kept),
+                "deleted": len(deleted),
+            },
+        }
+    )
+
+
+class _Conflict(Exception):
+    """Internal sentinel to roll back the transaction and return HTTP 409."""
+    pass
