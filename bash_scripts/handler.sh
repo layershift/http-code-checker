@@ -437,49 +437,49 @@ main() {
             check_ticket_status "$TICKET_TO_CHECK"
             ;;
 
---sync-server)
-    check_plesk
-    echo -e "${BLUE}Syncing domains for server: $HOSTNAME${NC}"
+        --sync-server)
+            check_plesk
+            echo -e "${BLUE}Syncing domains for server: $HOSTNAME${NC}"
 
-    SITES_JSON="["
-    FIRST=1
-    while read domain; do
-        [ -z "$domain" ] && continue
-        IP=$(get_domain_ip "$domain")
-        [ $FIRST -eq 0 ] && SITES_JSON+=","
-        SITES_JSON+="{\"name\":\"$domain\",\"ip\":\"$IP\"}"
-        FIRST=0
-    done < <(plesk bin domain --list)
-    SITES_JSON+="]"
+            SITES_JSON="["
+            FIRST=1
+            while read domain; do
+                [ -z "$domain" ] && continue
+                IP=$(get_domain_ip "$domain")
+                [ $FIRST -eq 0 ] && SITES_JSON+=","
+                SITES_JSON+="{\"name\":\"$domain\",\"ip\":\"$IP\"}"
+                FIRST=0
+            done < <(plesk bin domain --list)
+            SITES_JSON+="]"
 
-    PAYLOAD="{\"server\":\"$HOSTNAME\",\"sites\":$SITES_JSON}"
+            PAYLOAD="{\"server\":\"$HOSTNAME\",\"sites\":$SITES_JSON}"
 
-    # --- debug: show exactly what we send ---
-    echo -e "${YELLOW}Payload:${NC} $PAYLOAD"
+            # --- debug: show exactly what we send ---
+            # echo -e "${YELLOW}Payload:${NC} $PAYLOAD"
 
-    # --- capture body AND http status separately ---
-    RESPONSE=$(curl -s -w "\n__HTTP_STATUS__:%{http_code}" \
-        -X POST "${BASE_URL}/servers/sync-server/" \
-        -H "Content-Type: application/json" \
-        -d "$PAYLOAD")
+            # --- capture body AND http status separately ---
+            RESPONSE=$(curl -s -w "\n__HTTP_STATUS__:%{http_code}" \
+                -X POST "${BASE_URL}/servers/sync-server/" \
+                -H "Content-Type: application/json" \
+                -d "$PAYLOAD")
 
-    BODY="${RESPONSE%__HTTP_STATUS__*}"
-    STATUS="${RESPONSE##*__HTTP_STATUS__:}"
+            BODY="${RESPONSE%__HTTP_STATUS__*}"
+            STATUS="${RESPONSE##*__HTTP_STATUS__:}"
 
-    echo -e "${YELLOW}HTTP status:${NC} $STATUS"
-    echo -e "${YELLOW}Raw body:${NC}"
-    echo "$BODY"
+            # echo -e "${YELLOW}HTTP status:${NC} $STATUS"
+            # echo -e "${YELLOW}Raw body:${NC}"
+            # echo "$BODY"
 
-    if [ "$STATUS" = "200" ]; then
-        echo "$BODY" | python3 -m json.tool
-    else
-        echo -e "${RED}Request failed (status $STATUS)${NC}"
-    fi
-    echo ""
-    ;;
-        --help)
-            usage
+            if [ "$STATUS" = "200" ]; then
+                echo "$BODY" | python3 -m json.tool
+            else
+                echo -e "${RED}Request failed (status $STATUS)${NC}"
+            fi
+            echo ""
             ;;
+                --help)
+                    usage
+                    ;;
 
         *)
             echo -e "${RED}Unknown option: $1${NC}"
