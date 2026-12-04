@@ -15,6 +15,7 @@ dependencies = [
     "djangorestframework>=3.16.1",
     "drf-spectacular>=0.29.0",
     "gunicorn>=25.2.0",
+    "loguru>=0.8.0",
     "matplotlib>=3.10.8",
     "numpy>=2.4.2",
     "opencv-python>=4.13.0.92",

@@ -455,7 +455,7 @@ main() {
             PAYLOAD="{\"server\":\"$HOSTNAME\",\"sites\":$SITES_JSON}"
 
             # --- debug: show exactly what we send ---
-            # echo -e "${YELLOW}Payload:${NC} $PAYLOAD"
+            echo -e "${YELLOW}Payload:${NC} $PAYLOAD"
 
             # --- capture body AND http status separately ---
             RESPONSE=$(curl -s -w "\n__HTTP_STATUS__:%{http_code}" \
@@ -466,9 +466,9 @@ main() {
             BODY="${RESPONSE%__HTTP_STATUS__*}"
             STATUS="${RESPONSE##*__HTTP_STATUS__:}"
 
-            # echo -e "${YELLOW}HTTP status:${NC} $STATUS"
-            # echo -e "${YELLOW}Raw body:${NC}"
-            # echo "$BODY"
+            echo -e "${YELLOW}HTTP status:${NC} $STATUS"
+            echo -e "${YELLOW}Raw body:${NC}"
+            echo "$BODY"
 
             if [ "$STATUS" = "200" ]; then
                 echo "$BODY" | python3 -m json.tool

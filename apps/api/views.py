@@ -1,3 +1,5 @@
+import socket
+
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from django.http import JsonResponse
@@ -30,6 +32,7 @@ from drf_spectacular.utils import extend_schema
 from django.http import HttpResponse, HttpResponseNotFound
 from django.conf import settings
 from rest_framework import status
+from loguru import logger
 
 
 
@@ -3100,33 +3103,22 @@ import json
 @ip_allow(mode='all')
 def sync_server_sites(request):
     """
-    Reconcile the sites of a server with an authoritative list from the host.
+    Reconcile sites of a server with an authoritative list from the host.
 
-    Expected JSON payload:
+    Payload:
         {
-            "server": "zoltan.man-1.vm.plesk-server.com",
-            "sites": [
-                {"name": "example.com", "ip": "45.155.21.252"},
-                ...
-            ],
-            "dry_run": false,        # optional, default false
-            "allow_empty": false     # optional, default false — required to wipe a server
+          "server": "...",
+          "sites": [{"name": "example.com", "ip": "1.2.3.4"}, ...],
+          "dry_run": false,
+          "allow_empty": false
         }
 
-    Behavior:
-      - Server must already exist (matched by name).
-      - For each provided site:
-          * exists on THIS server   -> kept (server_ip refreshed if changed)
-          * exists on ANOTHER server -> 409, request aborted (transaction rolled back)
-          * does not exist          -> created
-      - Sites currently on this server but NOT in the payload -> deleted
-        (cascade removes snapshots/comparisons + remote files via pre_delete signals).
-
-    `dry_run: true` runs the full computation inside a transaction that is
-    rolled back at the end, so nothing is persisted. The response still lists
-    what *would* have happened.
+    Conflict policy (a site exists on a DIFFERENT server):
+      - Resolve the domain's A record.
+      - If the resolved IP belongs to THIS server -> move the Site here.
+      - Otherwise -> leave it on the other server, report under "skipped".
+        (Not deleted, not reassigned, not an error.)
     """
-    # ---- Parse payload ---------------------------------------------------
     try:
         payload = json.loads(request.body or "{}")
     except json.JSONDecodeError:
@@ -3142,62 +3134,49 @@ def sync_server_sites(request):
     if not isinstance(sites_data, list):
         return JsonResponse({"error": "'sites' must be a list"}, status=400)
 
-    # ---- Look up server --------------------------------------------------
     try:
         server = Server.objects.get(name=server_name)
     except Server.DoesNotExist:
-        return JsonResponse(
-            {"error": f"Server '{server_name}' not found"}, status=404
-        )
+        return JsonResponse({"error": f"Server '{server_name}' not found"}, status=404)
 
-    # ---- Validate incoming list before touching the DB -------------------
-    incoming = []           # list of (name, ip|None)
+    # ---- Validate payload ------------------------------------------------
+    incoming = []           # [(name, ip|None)]
     seen_names = set()
     for entry in sites_data:
         if not isinstance(entry, dict):
-            return JsonResponse(
-                {"error": "Each 'sites' entry must be an object"}, status=400
-            )
+            return JsonResponse({"error": "Each 'sites' entry must be an object"}, status=400)
         name = (entry.get("name") or "").strip()
         if not name:
-            return JsonResponse(
-                {"error": "Each site entry must have a non-empty 'name'"}, status=400
-            )
+            return JsonResponse({"error": "Each site entry must have a non-empty 'name'"}, status=400)
         if name in seen_names:
-            return JsonResponse(
-                {"error": f"Duplicate site name in payload: {name}"}, status=400
-            )
+            return JsonResponse({"error": f"Duplicate site name in payload: {name}"}, status=400)
         seen_names.add(name)
-
         ip = (entry.get("ip") or "").strip() or None
         incoming.append((name, ip))
 
-    # ---- Safety: refuse to wipe a whole server on an empty payload -------
     existing_qs = Site.objects.filter(server=server)
     if not incoming and existing_qs.exists() and not allow_empty:
         return JsonResponse(
-            {
-                "error": (
-                    "Refusing to delete all sites on this server. "
-                    "Pass 'allow_empty': true to confirm."
-                )
-            },
+            {"error": "Refusing to delete all sites. Pass 'allow_empty': true to confirm."},
             status=400,
         )
 
-    created, updated, kept, deleted = [], [], [], []
+    # Precompute "this server's IPs" once.
+    this_server_ips = _server_ips(server)
+    logger.info("sync %r: this_server_ips=%s", server.name, sorted(this_server_ips))
 
-    # ---- Apply changes (or simulate under dry_run) -----------------------
+    created, updated, kept, deleted = [], [], [], []
+    reassigned, skipped = [], []
+
     try:
         with transaction.atomic():
             existing_by_name = {s.name: s for s in existing_qs}
 
-            # Create or update incoming sites
             for name, ip in incoming:
                 site = existing_by_name.get(name)
 
+                # ---- Case 1: already on this server ----
                 if site is not None:
-                    # Already on this server.
                     if ip is not None and site.server_ip != ip:
                         site.server_ip = ip
                         site.save(update_fields=["server_ip"])
@@ -3206,38 +3185,68 @@ def sync_server_sites(request):
                         kept.append(name)
                     continue
 
-                # Not on this server — check for a cross-server conflict.
-                conflicting = (
-                    Site.objects.filter(name=name).exclude(server=server).first()
+                # ---- Case 2: exists on another server ----
+                other = (
+                    Site.objects
+                    .filter(name=name)
+                    .exclude(server=server)
+                    .select_related("server")
+                    .first()
                 )
-                if conflicting is not None:
-                    # Raising inside atomic() rolls back any earlier writes.
-                    raise _Conflict(
-                        f"Site '{name}' already exists on server "
-                        f"'{conflicting.server.name if conflicting.server else '<none>'}'. "
-                        f"Refusing to reassign."
-                    )
+                if other is not None:
+                    resolved = _resolve_ipv4(name)
+                    old_server_name = other.server.name if other.server else None
 
-                Site.objects.create(
-                    name=name,
-                    server=server,
-                    server_ip=ip,          # may be None
-                )
+                    if resolved is not None and resolved in this_server_ips:
+                        # DNS confirms it belongs here -> move it.
+                        other.server = server
+                        if ip is not None:
+                            other.server_ip = ip
+                        other.save(update_fields=["server", "server_ip"])
+                        reassigned.append({
+                            "name": name,
+                            "from": old_server_name,
+                            "resolved_ip": resolved,
+                            "site_id": other.id,
+                        })
+                        logger.warning(
+                            "sync %r: REASSIGNED site %r from %r (resolved %s)",
+                            server.name, name, old_server_name, resolved,
+                        )
+                    else:
+                        # Leave it where it is.
+                        skipped.append({
+                            "name": name,
+                            "on_server": old_server_name,
+                            "resolved_ip": resolved,
+                            "site_id": other.id,
+                            "reason": (
+                                "dns_unresolved" if resolved is None
+                                else "resolves_elsewhere"
+                            ),
+                        })
+                        logger.info(
+                            "sync %r: SKIPPED site %r (on %r, resolved=%s)",
+                            server.name, name, old_server_name, resolved,
+                        )
+                    continue
+
+                # ---- Case 3: brand new site ----
+                Site.objects.create(name=name, server=server, server_ip=ip)
                 created.append(name)
 
-            # Delete sites on this server not present in the payload.
+            # ---- Delete sites on this server not present in payload ----
             to_delete = existing_qs.exclude(name__in=seen_names)
             deleted = list(to_delete.values_list("name", flat=True))
             to_delete.delete()
 
             if dry_run:
-                # Roll everything back — nothing persists.
                 transaction.set_rollback(True)
 
-    except _Conflict as exc:
-        return JsonResponse({"error": str(exc)}, status=409)
+    except Exception:
+        logger.exception("sync_server_sites: unexpected failure for %r", server.name)
+        return JsonResponse({"error": "Internal error during sync"}, status=500)
 
-    # ---- Response --------------------------------------------------------
     return JsonResponse(
         {
             "server": server.name,
@@ -3245,17 +3254,53 @@ def sync_server_sites(request):
             "created": created,
             "updated": updated,
             "kept": kept,
+            "reassigned": reassigned,   # moved because DNS said it's ours
+            "skipped": skipped,         # left on the other server
             "deleted": deleted,
             "summary": {
                 "created": len(created),
                 "updated": len(updated),
                 "kept": len(kept),
+                "reassigned": len(reassigned),
+                "skipped": len(skipped),
                 "deleted": len(deleted),
             },
         }
     )
 
+# class _Conflict(Exception):
+#     """Internal sentinel to roll back the transaction and return HTTP 409."""
+#     pass
 
-class _Conflict(Exception):
-    """Internal sentinel to roll back the transaction and return HTTP 409."""
-    pass
+
+def _resolve_ipv4(hostname: str):
+    """Return the first IPv4 for hostname, or None. Never raises."""
+    try:
+        infos = socket.getaddrinfo(hostname, None, socket.AF_INET)
+        for info in infos:
+            ip = info[4][0]
+            if ip:
+                return ip
+    except (socket.gaierror, OSError) as exc:
+        logger.info("DNS resolution failed for %r: %s", hostname, exc)
+    return None
+
+
+def _server_ips(server) -> set:
+    """
+    Best-effort set of IPv4 addresses that belong to `server`.
+
+    Priority:
+      1. Server.ip_address (if set)
+      2. Distinct Site.server_ip of sites already on this server
+    """
+    ips = set()
+    if server.ip_address:
+        ips.add(str(server.ip_address))
+    ips.update(
+        Site.objects
+        .filter(server=server)
+        .exclude(server_ip__isnull=True)
+        .values_list("server_ip", flat=True)
+    )
+    return {ip for ip in ips if ip}
